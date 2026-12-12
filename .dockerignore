@@ -1,0 +1,7 @@
+.git/
+infra/
+tests/
+triage/
+.env
+.venv/
+__pycache__/

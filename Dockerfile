@@ -1,21 +1,17 @@
-# VULNERABLE DOCKERFILE — Accumulates the 3 critical containerization mistakes!
-FROM python:3.12
-
-WORKDIR /app
-
-# Installs unnecessary attack & debug tools directly into production image
-RUN apt-get update && apt-get install -y \
-    curl \
-    wget \
-    netcat-openbsd \
-    vim
-
+# ---- Stage 1 : build (pip et outils de build, jamais livrés en production) ----
+# Distroless debian12 embarque Python 3.11 -> même version ici
+FROM python:3.11-slim-bookworm AS builder
+WORKDIR /build
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+RUN pip install --no-cache-dir --target=/deps -r requirements.txt
 
-# Copies the entire repository (including .git, infra, tests) without .dockerignore
-COPY . .
-
-# Runs as root (UID 0) by default!
+# ---- Stage 2 : image finale minimale (pas de shell, pas de curl/wget/nc/vim) ----
+FROM gcr.io/distroless/python3-debian12:nonroot
+WORKDIR /app
+COPY --from=builder /deps /deps
+COPY app/ ./app/
+ENV PYTHONPATH=/deps PAYFLOW_DB_PATH=/tmp/payflow.db
+# Utilisateur non-root (UID 65532)
+USER 65532:65532
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
