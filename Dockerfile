@@ -1,12 +1,12 @@
 # ---- Stage 1 : build (pip et outils de build, jamais livrés en production) ----
-# Distroless debian12 embarque Python 3.11 -> même version ici
-FROM python:3.11-slim-bookworm AS builder
+# Distroless debian13 embarque Python 3.13 -> même version ici
+FROM python:3.13-slim-trixie AS builder
 WORKDIR /build
 COPY requirements.txt .
 RUN pip install --no-cache-dir --target=/deps -r requirements.txt
 
 # ---- Stage 2 : image finale minimale (pas de shell, pas de curl/wget/nc/vim) ----
-FROM gcr.io/distroless/python3-debian12:nonroot
+FROM gcr.io/distroless/python3-debian13:nonroot
 WORKDIR /app
 COPY --from=builder /deps /deps
 COPY app/ ./app/
