@@ -1,0 +1,34 @@
+name: Container Scan (Trivy Image)
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  trivy-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build de l'image
+        run: docker build -t payflow-api:${{ github.sha }} .
+
+      - name: Scan Trivy (bloquant HIGH/CRITICAL corrigeables)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: payflow-api:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: sarif
+          output: trivy-image.sarif
+          limit-severities-for-sarif: true
+
+      - name: Upload SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
