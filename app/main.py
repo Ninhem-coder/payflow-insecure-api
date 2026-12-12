@@ -24,7 +24,7 @@ def health_check():
 def list_merchant_transactions(merchant_id: str):
     conn = get_connection()
     cursor = conn.cursor()
-    # Direct string interpolation of user input into SQL query (SQL Injection)
+    # Requête paramétrée (?) : merchant_id est transmis séparément et traité comme une donnée, jamais comme du SQL
     cursor.execute(
         "SELECT id, merchant_id, amount, currency, status FROM transactions WHERE merchant_id = ?", (merchant_id,)
     )
@@ -35,15 +35,14 @@ def list_merchant_transactions(merchant_id: str):
 
 @app.get("/diagnostics/check-host")
 def check_partner_host(host: str):
-    # Executes shell command directly with unsanitized query parameter (Command Injection)
-    # Liste d'arguments sans shell : ; | $() ne sont plus interprétés
+    # Liste d'arguments sans shell=True : host est un seul argument, ; | $() ne sont plus interprétés
     output = subprocess.check_output(["echo", f"Host check queued for {host}"], text=True)
     return {"host": host, "status": "checked", "detail": output.strip()}
 
 
 @app.post("/webhooks/parse-config")
 def parse_webhook_config(payload: WebhookConfigPayload):
-    # Unsafe YAML deserialization using full Loader
+    # safe_load : ne construit que des types simples (dict, list, str...), aucun objet Python exécutable
     parsed = yaml.safe_load(payload.config_yaml)
     if not isinstance(parsed, dict):
         raise HTTPException(status_code=400, detail="Invalid YAML mapping")
