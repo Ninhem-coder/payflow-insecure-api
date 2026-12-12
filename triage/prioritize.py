@@ -58,35 +58,144 @@ def load_mock_vulnerabilities(path: Path) -> List[Dict[str, Any]]:
         return json.load(f)
 
 
+PRIORITY_MATRIX = [
+    # (score minimum, priorité, SLA, action)
+    (18, "P0", "< 24h", "Correctif d'urgence / mitigation immédiate (WAF, désactivation)"),
+    (12, "P1", "7 jours", "Correctif planifié dans le sprint en cours"),
+    (6, "P2", "30 jours", "Correctif dans le cycle de release normal"),
+    (2, "P3", "90 jours", "Backlog sécurité, traiter lors de la prochaine montée de version"),
+    (0, "P4", "Clôturé", "Clôturé : faux positif / code non atteignable (documenter)"),
+]
+
+# Trivy ne fournit pas ces métadonnées : on ne peut les ajouter qu'en enrichissant
+# manuellement (CISA KEV, analyse d'atteignabilité). Clé = CVE ID.
+TRIVY_ENRICHMENT: Dict[str, str] = {
+    # "CVE-2024-24762": "PUBLIC_POC",
+}
+
+
+def _cvss_v3(vuln: Dict[str, Any]) -> float:
+    """Retourne le meilleur score CVSS v3 disponible dans un résultat Trivy (NVD prioritaire)."""
+    cvss = vuln.get("CVSS") or {}
+    for source in ("nvd", "ghsa", "redhat"):
+        score = (cvss.get(source) or {}).get("V3Score")
+        if score is not None:
+            return float(score)
+    for data in cvss.values():
+        if data.get("V3Score") is not None:
+            return float(data["V3Score"])
+    return 0.0
+
+
 def parse_trivy_report(
     trivy_json_path: Path,
     trivy_sarif_path: Path,
     default_asset: str = "payflow-insecure-api",
     default_context: str = "INTERNET_FACING_CRITICAL",
 ) -> List[Dict[str, Any]]:
-    """
-    TODO:
-    Parse the real Trivy SCA report generated in Track 3:
-    - If `trivy_json_path` exists (`trivy fs --format json`), extract for each CVE:
-      `VulnerabilityID`, `PkgName`, `InstalledVersion`, `Severity`, and CVSS v3 score (if available).
-    - Otherwise, if `trivy_sarif_path` exists (SARIF format), extract `ruleId` and severity
-      from `runs[].results[]` and `runs[].tool.driver.rules[]`.
-    - Attach `asset_name = default_asset`, `asset_context = default_context`, and
-      `exploitability = "NO_KNOWN_EXPLOIT"` (or enrich with CISA KEV / reachability metadata).
-    - Return a normalized list matching the schema of `vuln_export.json`.
-    """
-    raise NotImplementedError("Implement parse_trivy_report() to ingest your real Trivy SCA output!")
+    """Normalise le rapport Trivy (JSON ou SARIF) au schéma de vuln_export.json."""
+    findings: List[Dict[str, Any]] = []
+    seen = set()
+
+    if trivy_json_path.exists():
+        report = json.loads(trivy_json_path.read_text(encoding="utf-8"))
+        for result in report.get("Results", []) or []:
+            for v in result.get("Vulnerabilities", []) or []:
+                key = (v["VulnerabilityID"], v["PkgName"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                findings.append({
+                    "cve_id": v["VulnerabilityID"],
+                    "package": v["PkgName"],
+                    "installed_version": v.get("InstalledVersion", "?"),
+                    "fixed_version": v.get("FixedVersion", ""),
+                    "asset_name": default_asset,
+                    "asset_context": default_context,
+                    "severity": v.get("Severity", "LOW").upper(),
+                    "cvss_score": _cvss_v3(v),
+                    "exploitability": TRIVY_ENRICHMENT.get(v["VulnerabilityID"], "NO_KNOWN_EXPLOIT"),
+                    "notes": f"Trivy brut ({result.get('Target', '?')}) — aucune donnée KEV/reachability",
+                })
+        return findings
+
+    if trivy_sarif_path.exists():
+        sarif = json.loads(trivy_sarif_path.read_text(encoding="utf-8"))
+        for run in sarif.get("runs", []):
+            rules = {r["id"]: r for r in run.get("tool", {}).get("driver", {}).get("rules", [])}
+            for res in run.get("results", []):
+                rule_id = res.get("ruleId", "UNKNOWN")
+                rule = rules.get(rule_id, {})
+                props = rule.get("properties", {})
+                tags = [t.upper() for t in props.get("tags", [])]
+                severity = next((t for t in ("CRITICAL", "HIGH", "MEDIUM", "LOW") if t in tags), "LOW")
+                text = res.get("message", {}).get("text", "")
+                package = text.split("Package: ")[1].split("\n")[0].strip() if "Package: " in text else "?"
+                key = (rule_id, package)
+                if key in seen:
+                    continue
+                seen.add(key)
+                findings.append({
+                    "cve_id": rule_id,
+                    "package": package,
+                    "installed_version": "?",
+                    "asset_name": default_asset,
+                    "asset_context": default_context,
+                    "severity": severity,
+                    "cvss_score": float(props.get("security-severity", 0) or 0),
+                    "exploitability": TRIVY_ENRICHMENT.get(rule_id, "NO_KNOWN_EXPLOIT"),
+                    "notes": "Trivy SARIF brut — aucune donnée KEV/reachability",
+                })
+        return findings
+
+    raise FileNotFoundError(
+        f"Aucun rapport Trivy trouvé ({trivy_json_path.name} ou {trivy_sarif_path.name}). "
+        "Lancez : trivy fs --scanners vuln --format json --output triage/trivy_initial_report.json ."
+    )
 
 
 def evaluate_vulnerability(vuln: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    TODO:
-    1. Look up ctx_score, sev_score, and exp_score from the lookup tables above.
-    2. Calculate total_score = ctx_score * sev_score * exp_score.
-    3. Assign `priority` (P0..P4), `sla`, and `action` according to the risk matrix.
-    4. Return an enriched dictionary ready for sorting and Markdown reporting.
-    """
-    raise NotImplementedError("Implement evaluate_vulnerability() for Track 6!")
+    ctx_score = ASSET_CONTEXT_SCORES.get(vuln.get("asset_context", ""), 1)
+    sev_score = SEVERITY_SCORES.get(str(vuln.get("severity", "")).upper(), 1)
+    exp_score = EXPLOITABILITY_SCORES.get(vuln.get("exploitability", ""), 1)
+    total_score = ctx_score * sev_score * exp_score
+
+    for threshold, priority, sla, action in PRIORITY_MATRIX:
+        if total_score >= threshold:
+            break
+
+    return {
+        **vuln,
+        "ctx_score": ctx_score,
+        "sev_score": sev_score,
+        "exp_score": exp_score,
+        "score": total_score,
+        "priority": priority,
+        "sla": sla,
+        "action": action,
+    }
+
+
+def _count(results: List[Dict[str, Any]]) -> Dict[str, int]:
+    counts = {p: 0 for p in ("P0", "P1", "P2", "P3", "P4")}
+    for r in results:
+        counts[r["priority"]] += 1
+    return counts
+
+
+def _table(results: List[Dict[str, Any]]) -> List[str]:
+    lines = [
+        "| Rang | CVE | Paquet | Version | Actif | Contexte | Sévérité (CVSS) | Exploitabilité | Score | Priorité | SLA |",
+        "|---:|---|---|---|---|---|---|---|---:|:---:|---|",
+    ]
+    for i, r in enumerate(results, 1):
+        lines.append(
+            f"| {i} | {r['cve_id']} | {r['package']} | {r.get('installed_version', '?')} | "
+            f"{r.get('asset_name', '?')} | {r['asset_context']} ({r['ctx_score']}) | "
+            f"{r['severity']} ({r.get('cvss_score', 0)}) | {r['exploitability']} ({r['exp_score']}) | "
+            f"**{r['score']}** | **{r['priority']}** | {r['sla']} |"
+        )
+    return lines
 
 
 def generate_markdown_report(
@@ -94,14 +203,47 @@ def generate_markdown_report(
     trivy_results: List[Dict[str, Any]],
     output_path: Path,
 ) -> None:
-    """
-    TODO:
-    Generate `triage/report_p0_p4.md` containing 3 sections:
-    1. Comparative Summary (P0, P1, P2, P3, P4 counts: Enriched Mock vs. Real Trivy SCA).
-    2. Detailed Ranking — Enriched Mock Dataset (`vuln_export.json`) sorted by descending score.
-    3. Detailed Ranking — Real Trivy SCA Output (`payflow-insecure-api`) sorted by descending score.
-    """
-    raise NotImplementedError("Implement generate_markdown_report() for Track 6!")
+    mock_counts, trivy_counts = _count(mock_results), _count(trivy_results)
+    sla = {p: s for _, p, s, _ in PRIORITY_MATRIX}
+    out = [
+        "# Rapport de priorisation P0–P4 — Mock enrichi vs Trivy réel",
+        "",
+        "Formule : **Score = Contexte actif (1–3) × Sévérité (1–3) × Exploitabilité réelle (0–3)**",
+        "",
+        "## 1. Synthèse comparative",
+        "",
+        "| Priorité | SLA | Mock enrichi | Trivy réel |",
+        "|:---:|---|---:|---:|",
+    ]
+    for p in ("P0", "P1", "P2", "P3", "P4"):
+        out.append(f"| {p} | {sla[p]} | {mock_counts[p]} | {trivy_counts[p]} |")
+    out += [
+        f"| **Total** | | **{len(mock_results)}** | **{len(trivy_results)}** |",
+        "",
+        "### Métadonnées disponibles selon la source",
+        "",
+        "| Métadonnée | Mock enrichi | Trivy brut |",
+        "|---|:---:|:---:|",
+        "| Sévérité / CVSS | ✅ | ✅ |",
+        "| Version corrigée | ❌ | ✅ |",
+        "| Contexte d'actif (exposition Internet, criticité) | ✅ | ❌ (valeur par défaut imposée) |",
+        "| Exploitation active (CISA KEV) | ✅ | ❌ |",
+        "| Atteignabilité du code (Reachability) | ✅ | ❌ |",
+        "",
+        "> Sans enrichissement, toutes les alertes Trivy reçoivent `NO_KNOWN_EXPLOIT` (×1) : une CVE "
+        "activement exploitée est sous-priorisée, et une CVE CRITICAL non atteignable ne peut jamais "
+        "descendre en P4. Le CVSS brut mesure la gravité théorique, pas le risque réel.",
+        "",
+        "## 2. Classement détaillé — Mock enrichi (`vuln_export.json`)",
+        "",
+        *_table(mock_results),
+        "",
+        "## 3. Classement détaillé — Trivy réel (`payflow-insecure-api`, requirements.txt initial)",
+        "",
+        *_table(trivy_results),
+        "",
+    ]
+    output_path.write_text("\n".join(out), encoding="utf-8")
 
 
 def main() -> None:
