@@ -1,0 +1,12 @@
+title = "PayFlow Gitleaks config"
+
+# On garde toutes les règles de détection par défaut de Gitleaks
+[extend]
+useDefault = true
+
+# Faux positif : clé Stripe factice utilisée uniquement par les tests unitaires
+[[allowlists]]
+description = "Fake Stripe-like fixture key utilisé seulement par les tests unitaires (tests/test_api.py)"
+condition = "AND"
+paths = ['''(^|/)tests/test_api\.py$''']
+regexes = ['''^sk_test_51PayFlowUnitTestMockKey0+$''']
